@@ -27,7 +27,7 @@ make acpi       # regenerate the ACPI tables (needs iasl)
 make hvf-win    # native Windows VMM (build/hvf_win)
 ```
 
-Example (keep VMs under `~/Documents/Virtual Machines/`; Windows writes to the disk, so work on a copy kept in the same VM folder and delete it afterwards):
+Example (VMs are kept under `~/Documents/Virtual Machines/`; Windows writes to the disk directly):
 
 ```sh
 VM="$HOME/Documents/Virtual Machines/Windows 11 Pro/Windows 11 Pro GMBox/Windows 11 Pro.vmfc"
