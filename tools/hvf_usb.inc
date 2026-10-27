@@ -61,9 +61,9 @@ struct usb_dev {
     uint8_t ctl_buf[256];
     int ctl_len, ctl_dir_in, ctl_stage;   /* stage: 0 idle, 1 data, 2 status */
     /* interrupt IN queue (8-byte reports; mouse uses 4) */
-    uint8_t q[256][8];
+    uint8_t q[4096][8];
     int qh, qt;
-    uint8_t mq[256][8];
+    uint8_t mq[4096][8];
     int mqh, mqt;
 };
 static struct usb_dev usb_devs[USB_NPORTS];
@@ -78,7 +78,7 @@ static void msc_detach(void);
 
 static void q_push(struct usb_dev *d, const uint8_t *r)
 {
-    int n = (d->qt + 1) & 255;
+    int n = (d->qt + 1) & 4095;
     if (n == d->qh)
         return;
     memcpy(d->q[d->qt], r, 8);
@@ -87,7 +87,7 @@ static void q_push(struct usb_dev *d, const uint8_t *r)
 
 static void mq_push(struct usb_dev *d, const uint8_t *r)
 {
-    int n = (d->mqt + 1) & 255;
+    int n = (d->mqt + 1) & 4095;
     if (n == d->mqh)
         return;
     memcpy(d->mq[d->mqt], r, 8);
@@ -561,7 +561,7 @@ static void usb_qh(uint32_t qha, int periodic)
                 int len = 8;
                 n = (int)total < len ? (int)total : len;
                 usb_buf_copy(&qh[7], offset, d->q[d->qh], (uint32_t)n, 1);
-                d->qh = (d->qh + 1) & 255;
+                d->qh = (d->qh + 1) & 4095;
             }
         } else if (d->is_composite && ep == 2 && pid == 1) {  /* mouse interrupt IN */
             if (d->mqh == d->mqt) {
@@ -570,7 +570,7 @@ static void usb_qh(uint32_t qha, int periodic)
                 int len = 4;
                 n = (int)total < len ? (int)total : len;
                 usb_buf_copy(&qh[7], offset, d->mq[d->mqh], (uint32_t)n, 1);
-                d->mqh = (d->mqh + 1) & 255;
+                d->mqh = (d->mqh + 1) & 4095;
             }
         } else {
             res = 2;
