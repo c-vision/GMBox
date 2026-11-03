@@ -10,7 +10,8 @@
  *
  * Input comes from a FIFO (GMBOX_INPUT=path), one command per line:
  *   type <text>        key <name>        wait <ms>
- *   move <dx> <dy>     click l|r|m       down l|r|m   up l|r|m   wheel <n>
+ *   point <x> <y>     click l|r|m       down l|r|m   up l|r|m   wheel <n>
+ * point axes are absolute normalized coordinates 0..32767 (top-left origin).
  * names: enter esc tab space bksp del up down left right home end pgup pgdn f1..f12
  *        win, and combos like ctrl+alt+del, shift+tab.
  *
@@ -41,12 +42,16 @@ static const uint8_t kbd_report_desc[] = {
     0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65,
     0x81, 0x00, 0xC0
 };
+#include "hvf_pointer.h"
+/* Absolute X/Y, 0..32767. Buttons and relative wheel share a six-byte report. */
 static const uint8_t mouse_report_desc[] = {
-    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09,
-    0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01,
-    0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30,
-    0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03,
-    0x81, 0x06, 0xC0, 0xC0
+    0x05,0x01,0x09,0x02,0xa1,0x01,0x09,0x01,0xa1,0x00,
+    0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,
+    0x95,0x03,0x75,0x01,0x81,0x02,0x95,0x01,0x75,0x05,0x81,0x01,
+    0x05,0x01,0x09,0x30,0x09,0x31,0x15,0x00,0x26,0xff,0x7f,
+    0x75,0x10,0x95,0x02,0x81,0x02,
+    0x09,0x38,0x15,0x81,0x25,0x7f,0x75,0x08,0x95,0x01,0x81,0x06,
+    0xc0,0xc0
 };
 
 struct usb_dev {
@@ -60,10 +65,11 @@ struct usb_dev {
     uint8_t setup[8];
     uint8_t ctl_buf[256];
     int ctl_len, ctl_dir_in, ctl_stage;   /* stage: 0 idle, 1 data, 2 status */
-    /* interrupt IN queue (8-byte reports; mouse uses 4) */
+    /* interrupt IN queue (keyboard 8 bytes; absolute pointer 6 bytes) */
     uint8_t q[4096][8];
     int qh, qt;
     uint8_t mq[4096][8];
+    uint8_t mq_motion[4096];
     int mqh, mqt;
 };
 static struct usb_dev usb_devs[USB_NPORTS];
@@ -85,12 +91,18 @@ static void q_push(struct usb_dev *d, const uint8_t *r)
     d->qt = n;
 }
 
-static void mq_push(struct usb_dev *d, const uint8_t *r)
+static void mq_push(struct usb_dev *d, const uint8_t *r, int motion)
 {
+    int prev=(d->mqt-1)&4095;
+    if (motion && d->mqh!=d->mqt && d->mq_motion[prev] && d->mq[prev][0]==r[0]) {
+        memcpy(d->mq[prev],r,8); /* latest position; never replace a button/wheel edge */
+        return;
+    }
     int n = (d->mqt + 1) & 4095;
     if (n == d->mqh)
         return;
     memcpy(d->mq[d->mqt], r, 8);
+    d->mq_motion[d->mqt]=(uint8_t)motion;
     d->mqt = n;
 }
 
@@ -116,22 +128,22 @@ static int usb_config_desc(struct usb_dev *d, uint8_t *o)
         return msc_config_desc(d, o);
     if (d->is_composite) {
         static const uint8_t c[] = {
-            9, 2, 59, 0, 1, 1, 0, 0x80, 50,
+            9, 2, 59, 0, 2, 1, 0, 0x80, 50,
             9, 4, 0, 0, 1, 3, 1, 1, 0,
-            9, 0x21, 0x11, 0x01, 0, 1, 0x22, 0x3f, 0,
+            9, 0x21, 0x11, 0x01, 0, 1, 0x22, sizeof kbd_report_desc, 0,
             7, 5, 0x81, 3, 8, 0, 8,
-            9, 4, 1, 0, 1, 3, 1, 2, 0,
-            9, 0x21, 0x11, 0x01, 0, 1, 0x22, 0x32, 0,
-            7, 5, 0x82, 3, 4, 0, 0x0a
+            9, 4, 1, 0, 1, 3, 0, 0, 0,
+            9, 0x21, 0x11, 0x01, 0, 1, 0x22, sizeof mouse_report_desc, 0,
+            7, 5, 0x82, 3, HVF_POINTER_REPORT_SIZE, 0, 0x0a
         };
         memcpy(o, c, sizeof c);
         return (int)sizeof c;
     }
     int rdl = d->is_kbd ? (int)sizeof kbd_report_desc : (int)sizeof mouse_report_desc;
-    int mp = d->is_kbd ? 8 : 4;
+    int mp = d->is_kbd ? 8 : HVF_POINTER_REPORT_SIZE;
     uint8_t c[] = {
         9, 2, 34, 0, 1, 1, 0, 0xA0, 50,
-        9, 4, 0, 0, 1, 3, 1, (uint8_t)(d->is_kbd ? 1 : 2), 0,
+        9, 4, 0, 0, 1, 3, (uint8_t)(d->is_kbd ? 1 : 0), (uint8_t)(d->is_kbd ? 1 : 0), 0,
         9, 0x21, 0x11, 0x01, 0, 1, 0x22, (uint8_t)rdl, 0,
         7, 5, 0x81, 3, (uint8_t)mp, 0, 7
     };
@@ -158,7 +170,7 @@ static int usb_setup(struct usb_dev *d, const uint8_t *s)
             int t = wv >> 8, i = wv & 0xff;
             if (t == 1) {
                 uint8_t dd[] = { 18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x27, 0x06,
-                                 (uint8_t)(d->is_kbd ? 1 : 2), 0, 0x00, 0x01, 1, 2, 3, 1 };
+                                 (uint8_t)(d->is_composite ? 4 : d->is_kbd ? 1 : 2), 0, 0x00, 0x01, 1, 2, 3, 1 };
                 memcpy(d->ctl_buf, dd, 18);
                 d->ctl_len = 18;
             } else if (t == 2) {
@@ -195,7 +207,7 @@ static int usb_setup(struct usb_dev *d, const uint8_t *s)
         switch (br) {
         case 0x0a: case 0x0b: break;                  /* SET_IDLE, SET_PROTOCOL */
         case 0x09: break;                             /* SET_REPORT: data stage ignored */
-        case 0x01: { uint16_t wi = (uint16_t)(s[4] | (s[5] << 8)); memset(d->ctl_buf, 0, 8); d->ctl_len = (d->is_composite && wi == 1) ? 4 : (d->is_kbd ? 8 : 4); break; }
+        case 0x01: { uint16_t wi = (uint16_t)(s[4] | (s[5] << 8)); memset(d->ctl_buf, 0, 8); d->ctl_len = (d->is_composite && wi == 1) ? HVF_POINTER_REPORT_SIZE : (d->is_kbd ? 8 : HVF_POINTER_REPORT_SIZE); break; }
         case 0x03: d->ctl_buf[0] = 1; d->ctl_len = 1; break;
         case 0x02: d->ctl_buf[0] = 0; d->ctl_len = 1; break;
         default: return -1;
@@ -214,6 +226,14 @@ static char usb_inbuf[512];
 static int usb_inlen;
 static uint64_t usb_wait_until;
 static uint8_t mouse_btn;
+static uint16_t mouse_x=16384, mouse_y=16384;
+static void mouse_report(int wheel, int motion)
+{
+    uint8_t r[8];
+    hvf_pointer_report(r,mouse_btn,mouse_x,mouse_y,wheel);
+    mq_push(&usb_devs[0],r,motion);
+}
+
 
 static int hid_for_char(char c, int *shift)
 {
@@ -288,23 +308,23 @@ static void usb_cmd_line(char *l)
         else if (!strcmp(arg, "detach")) msc_detach();
     } else if (!strcmp(l, "wait") && arg) {
         usb_wait_until = mach_absolute_time() + (uint64_t)atoi(arg) * 24000ULL;
+    } else if (!strcmp(l, "point") && arg) {
+        int x,y; char extra;
+        if (sscanf(arg,"%d %d %c",&x,&y,&extra)!=2) return;
+        mouse_x=(uint16_t)(x<0?0:x>32767?32767:x);
+        mouse_y=(uint16_t)(y<0?0:y>32767?32767:y);
+        mouse_report(0,1);
     } else if (!strcmp(l, "move") && arg) {
-        int dx = 0, dy = 0; sscanf(arg, "%d %d", &dx, &dy);
-        while (dx || dy) {
-            int sx = dx > 127 ? 127 : dx < -127 ? -127 : dx, sy = dy > 127 ? 127 : dy < -127 ? -127 : dy;
-            uint8_t r[8] = { mouse_btn, (uint8_t)(int8_t)sx, (uint8_t)(int8_t)sy, 0 };
-            mq_push(&usb_devs[0], r);
-            dx -= sx; dy -= sy;
-        }
+        /* Relative scripts must migrate to normalized absolute point commands. */
+        return;
     } else if (!strcmp(l, "wheel") && arg) {
-        uint8_t r[8] = { mouse_btn, 0, 0, (uint8_t)(int8_t)atoi(arg) };
-        mq_push(&usb_devs[0], r);
+        mouse_report(atoi(arg),0);
     } else if ((!strcmp(l, "click") || !strcmp(l, "down") || !strcmp(l, "up")) && arg) {
         uint8_t b = arg[0] == 'r' ? 2 : arg[0] == 'm' ? 4 : 1;
-        uint8_t r[8] = { 0 };
-        if (l[0] != 'u') { mouse_btn |= b; r[0] = mouse_btn; mq_push(&usb_devs[0], r); }
-        if (l[0] != 'd') { mouse_btn &= (uint8_t)~b; r[0] = mouse_btn; mq_push(&usb_devs[0], r); }
+        if (l[0] != 'u') { mouse_btn |= b; mouse_report(0,0); }
+        if (l[0] != 'd') { mouse_btn &= (uint8_t)~b; mouse_report(0,0); }
     }
+
 }
 
 static void usb_input_poll(void)
@@ -567,7 +587,7 @@ static void usb_qh(uint32_t qha, int periodic)
             if (d->mqh == d->mqt) {
                 res = 1;
             } else {
-                int len = 4;
+                int len = HVF_POINTER_REPORT_SIZE;
                 n = (int)total < len ? (int)total : len;
                 usb_buf_copy(&qh[7], offset, d->mq[d->mqh], (uint32_t)n, 1);
                 d->mqh = (d->mqh + 1) & 4095;

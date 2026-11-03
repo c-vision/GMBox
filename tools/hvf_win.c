@@ -1575,6 +1575,17 @@ static void control_tick(void *arg)
         __atomic_store_n(&g_kick_failed, 1, __ATOMIC_RELEASE);
 }
 
+static uint64_t fb_interval_us(void)
+{
+    const char *s=getenv("GMBOX_FB_INTERVAL_MS");
+    if (s && *s) {
+        char *end;
+        unsigned long ms=strtoul(s,&end,10);
+        if (!*end && ms>=16 && ms<=10000) return (uint64_t)ms*1000;
+    }
+    return env_seconds("GMBOX_FB_INTERVAL",10)*1000000;
+}
+
 /* Called only after hv_vcpu_run returns, on its owning thread. */
 static void owner_tasks(void)
 {
@@ -1602,7 +1613,7 @@ static void owner_tasks(void)
     }
     if (getenv("GMBOX_FB_DUMP") && now >= g_fb_due) {
         fb_snapshot();
-        g_fb_due = now + env_seconds("GMBOX_FB_INTERVAL", 10) * 1000000;
+        g_fb_due = now + fb_interval_us();
     }
     if (getenv("GMBOX_AUTOENTER") && now >= g_auto_due) {
         autoenter_poll();
@@ -1849,7 +1860,7 @@ int main(int argc, char **argv)
     uint64_t start = host_us();
     g_watchdog_due = watchdog_sec > 0 ? start + (uint64_t)watchdog_sec * 1000000 : 0;
     g_sample_due = start + 5000;
-    g_fb_due = start + env_seconds("GMBOX_FB_INTERVAL", 10) * 1000000;
+    g_fb_due = start + fb_interval_us();
     g_auto_due = start + 2000000;
     int worker_error = hvf_worker_start(&g_control_worker, 1000, control_tick, NULL);
     if (worker_error) {
