@@ -28,7 +28,7 @@ static uint32_t usb_cmd, usb_sts, usb_intr, usb_frindex_base, usb_ctrlds, usb_pe
 static uint32_t usb_portsc[USB_NPORTS];
 static int usb_port_reset[USB_NPORTS];
 static uint64_t usb_t0;
-volatile int g_usb_tick;
+
 
 /* ------------------------------------------------------------------ */
 /* HID devices                                                         */
@@ -645,16 +645,6 @@ static void usb_tick(void)
     usb_irq_update();
 }
 
-static void *usb_tick_thread(void *arg)
-{
-    (void)arg;
-    for (;;) {
-        usleep(1000);
-        g_usb_tick = 1;
-        hv_vcpus_exit(&g_vcpu, 1);
-    }
-    return NULL;
-}
 
 #include "hvf_usb_msc.inc"
 
@@ -690,6 +680,5 @@ static void usb_init(void)
         if (g_usb_fifo < 0)
             fprintf(stderr, "usb: cannot open input fifo %s: %s\n", fifo, strerror(errno));
     }
-    pthread_t t;
-    pthread_create(&t, NULL, usb_tick_thread, NULL);
+
 }

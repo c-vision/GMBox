@@ -21,6 +21,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <signal.h>
+#include "hvf_host.h"
 #include <mach/mach_time.h>
 #include <libkern/OSCacheControl.h>
 
@@ -50,6 +52,9 @@
 #define VARS_PATH   "/Users/gaetano/Documents/Virtual Machines/Windows 11 Pro/Windows 11 Pro GMBox/Windows 11 Pro.vmfc/vars.fd"
 #define DISK_PATH   "/Users/gaetano/Documents/Virtual Machines/Windows 11 Pro/Windows 11 Pro GMBox/Windows 11 Pro.vmfc/disk.raw"
 #define DTB_PATH    "/Users/gaetano/Documents/Projects/GMBox/tools/qemu-virt-nvme-gic3-flash.dtb"
+#ifndef GMBOX_INSTANCE_LOCK_PATH
+#define GMBOX_INSTANCE_LOCK_PATH "/Users/gaetano/Documents/Virtual Machines/.gmbox-hvf.lock"
+#endif
 
 #define NVME_QMAX   16
 #define NVME_QSIZE  64
@@ -162,7 +167,14 @@ static unsigned ecam_hits, nvme_hits;
 static uint16_t bswap16(uint16_t v) { return __builtin_bswap16(v); }
 
 static hv_vcpu_t g_vcpu;
-static volatile int g_watchdog_fired;
+static int g_watchdog_fired;
+static struct hvf_worker g_control_worker = HVF_WORKER_INIT;
+static int g_tick_pending, g_kick_failed;
+static volatile sig_atomic_t g_stop_signal;
+static int g_vm_created, g_vcpu_created, g_vars_loaded, g_cleanup_failed;
+static int g_instance_fd = -1, g_vars_fd = -1, g_reboot_requested;
+static void vm_cleanup(void);
+
 
 static void fail(hv_return_t r, const char *what)
 {
@@ -446,12 +458,7 @@ static void pcs_dump(void)
         g_pcs[bi].n = 0;
     }
 }
-static void *pcs_thread(void *arg)
-{
-    (void)arg;
-    for (;;) { usleep(5000); if (g_watchdog_fired) break; hv_vcpus_exit(&g_pcs_vcpu, 1); }
-    return NULL;
-}
+
 static int g_kdbrk;
 static void patch_pmu_access(void *buf, size_t len)
 {
@@ -894,28 +901,7 @@ static void nvme_write(uint64_t off, uint64_t value, int size)
 /* Completes queued commands shortly after the doorbell write, like a real
  * controller: the guest driver finishes its submission bookkeeping before
  * the completion/interrupt arrives. */
-static void *nvme_worker(void *arg)
-{
-    (void)arg;
-    pthread_mutex_lock(&nvme_mu);
-    for (;;) {
-        int work = 0;
-        for (uint32_t i = 0; i < NVME_QMAX; i++)
-            if (nq[i].sq_head != nq[i].sq_tail)
-                work = 1;
-        if (!work) {
-            pthread_cond_wait(&nvme_cv, &nvme_mu);
-            continue;
-        }
-        pthread_mutex_unlock(&nvme_mu);
-        usleep(g_nvme_delay_us);
-        pthread_mutex_lock(&nvme_mu);
-        for (uint32_t i = 0; i < NVME_QMAX; i++)
-            if (nq[i].sq_head != nq[i].sq_tail)
-                nvme_process(i);
-    }
-    return NULL;
-}
+
 
 #include "hvf_usb.inc"
 
@@ -1126,7 +1112,7 @@ static void write_reg(hv_vcpu_t vcpu, uint32_t rt, uint64_t v)
 #include "hvf_trace.inc"
 static int uart_rx_have;
 static unsigned char uart_rx_byte;
-volatile int g_uart_inject;
+int g_uart_inject;
 
 static void uart_poll(void)
 {
@@ -1436,21 +1422,10 @@ static void mmio(hv_vcpu_t vcpu, hv_vcpu_exit_t *e)
 }
 
 static char **g_argv;
+/* The owner leaves the run loop; persistence/re-exec happen after teardown. */
 static void vm_reboot(void)
 {
-    const char *vp = getenv("GMBOX_VARS") ? getenv("GMBOX_VARS") : VARS_PATH;
-    if (!getenv("GMBOX_VARS_RO")) {
-        FILE *vf = fopen(vp, "r+b");
-        if (vf) {
-            fwrite(g_vars, 1, VARS_SIZE, vf);
-            fclose(vf);
-        }
-    }
-    if (disk_fd >= 0)
-        fsync(disk_fd);
-    if (g_argv)
-        execv(g_argv[0], g_argv);
-    perror("execv");
+    g_reboot_requested = 1;
 }
 
 static int psci(hv_vcpu_t vcpu)
@@ -1549,18 +1524,16 @@ static void dump_ram_snapshot(void)
 #include "hvf_steptrace.inc"
 #include "hvf_kdbrk.inc"
 
-static void *watchdog(void *arg)
+static void watchdog_dump(void)
 {
-    long sec = (long)arg;
     uint32_t magic = 0;
-    if (sec <= 0)
-        return NULL;
-    sleep((unsigned)sec);
-    g_watchdog_fired = 1;
     memcpy(&magic, g_ram, 4);
     fprintf(stderr, "watchdog: ecam=%u nvme=%u dtb_magic=0x%x bar=0x%llx\n",
             ecam_hits, nvme_hits, magic, (unsigned long long)nvme_bar);
     { uint64_t e1=0,l1=0,f1=0,d0=0; hv_vcpu_get_sys_reg(g_vcpu,HV_SYS_REG_ESR_EL1,&e1); hv_vcpu_get_sys_reg(g_vcpu,HV_SYS_REG_ELR_EL1,&l1); hv_vcpu_get_sys_reg(g_vcpu,HV_SYS_REG_FAR_EL1,&f1); hv_vcpu_get_sys_reg(g_vcpu,HV_SYS_REG_ID_AA64DFR0_EL1,&d0); fprintf(stderr,"guest ESR_EL1=0x%llx ELR_EL1=0x%llx FAR=0x%llx DFR0=0x%llx\n",(unsigned long long)e1,(unsigned long long)l1,(unsigned long long)f1,(unsigned long long)d0);}
+    /* Do not fault in/scan the entire 8 GiB guest on an ordinary timeout. */
+    if (!getenv("GMBOX_FULL_RAM_SCAN"))
+        return;
     { const uint32_t *w = (const uint32_t *)((uint8_t *)g_ram + 0x7c46ddd4 - 16); for (int i=0;i<10;i++) fprintf(stderr,"insn[%+d]=%08x\n",(i-4),w[i]); }
     scan_loaded("pci-host-ecam-generic");
     dump_ram_snapshot();
@@ -1568,8 +1541,129 @@ static void *watchdog(void *arg)
     scan_loaded("PciHostBridgeDxe");
     scan_loaded("NvmExpressDxe");
     scan_loaded("bootmgfw");
-    hv_vcpus_exit(&g_vcpu, 1);
-    return NULL;
+}
+
+static uint64_t g_watchdog_due, g_sample_due, g_step_due, g_fb_due, g_auto_due;
+
+static uint64_t host_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
+}
+
+static uint64_t env_seconds(const char *name, unsigned fallback)
+{
+    const char *s = getenv(name);
+    char *end;
+    unsigned long n = s ? strtoul(s, &end, 10) : 0;
+    return s && *s && !*end && n && n <= 86400 ? n : fallback;
+}
+
+static void stop_signal(int sig)
+{
+    g_stop_signal = sig;
+}
+
+/* The only cross-thread Hypervisor operation. The worker's stop/join fences
+ * this callback before vCPU destruction. The handle is immutable while alive. */
+static void control_tick(void *arg)
+{
+    (void)arg;
+    __atomic_store_n(&g_tick_pending, 1, __ATOMIC_RELEASE);
+    if (hv_vcpus_exit(&g_vcpu, 1) != HV_SUCCESS)
+        __atomic_store_n(&g_kick_failed, 1, __ATOMIC_RELEASE);
+}
+
+/* Called only after hv_vcpu_run returns, on its owning thread. */
+static void owner_tasks(void)
+{
+    uint64_t now = host_us();
+    if (g_watchdog_due && now >= g_watchdog_due) {
+        g_watchdog_fired = 1;
+        g_watchdog_due = 0;
+        watchdog_dump();
+        return;
+    }
+    if (g_step_due && now >= g_step_due) {
+        g_st_arm = 1;
+        g_step_due = 0;
+    }
+    if (g_pcsample && now >= g_sample_due) {
+        uint64_t pc = 0, cpsr = 0, e = 0, l = 0, f = 0;
+        hv_vcpu_get_reg(g_vcpu, HV_REG_PC, &pc);
+        hv_vcpu_get_reg(g_vcpu, HV_REG_CPSR, &cpsr);
+        pcs_add(pc, cpsr);
+        hv_vcpu_get_sys_reg(g_vcpu, HV_SYS_REG_ESR_EL1, &e);
+        hv_vcpu_get_sys_reg(g_vcpu, HV_SYS_REG_ELR_EL1, &l);
+        hv_vcpu_get_sys_reg(g_vcpu, HV_SYS_REG_FAR_EL1, &f);
+        exs_add(e, l, f);
+        g_sample_due = now + 5000;
+    }
+    if (getenv("GMBOX_FB_DUMP") && now >= g_fb_due) {
+        fb_snapshot();
+        g_fb_due = now + env_seconds("GMBOX_FB_INTERVAL", 10) * 1000000;
+    }
+    if (getenv("GMBOX_AUTOENTER") && now >= g_auto_due) {
+        autoenter_poll();
+        g_auto_due = now + 2000000;
+    }
+}
+
+static void vm_cleanup(void)
+{
+    static int done;
+    if (done)
+        return;
+    done = 1;
+    int err = hvf_worker_stop(&g_control_worker);
+    if (err) {
+        fprintf(stderr, "worker join: %s; explicit VM teardown skipped\n", strerror(err));
+        g_cleanup_failed = 1;
+        return;
+    }
+    if (g_vcpu_created) {
+        hv_return_t r = hv_vcpu_destroy(g_vcpu);
+        if (r != HV_SUCCESS) {
+            fprintf(stderr, "hv_vcpu_destroy=0x%x\n", (unsigned)r);
+            g_cleanup_failed = 1;
+            return;
+        }
+        g_vcpu_created = 0;
+    }
+    if (g_vm_created) {
+        hv_return_t r = hv_vm_destroy();
+        if (r != HV_SUCCESS) {
+            fprintf(stderr, "hv_vm_destroy=0x%x\n", (unsigned)r);
+            g_cleanup_failed = 1;
+            return;
+        }
+        g_vm_created = 0;
+    }
+    if (g_vars_loaded && g_vars_fd >= 0 && !getenv("GMBOX_VARS_RO")) {
+        size_t off = 0;
+        while (off < VARS_SIZE) {
+            ssize_t n = pwrite(g_vars_fd, (uint8_t *)g_vars + off, VARS_SIZE - off, (off_t)off);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0) {
+                fprintf(stderr, "VARS write failed: %s\n", n < 0 ? strerror(errno) : "short write");
+                g_cleanup_failed = 1;
+                break;
+            }
+            off += (size_t)n;
+        }
+        if (fsync(g_vars_fd) < 0) g_cleanup_failed = 1;
+    }
+    if (disk_fd >= 0) {
+        if (fsync(disk_fd) < 0) g_cleanup_failed = 1;
+        close(disk_fd); disk_fd = -1;
+    }
+    if (g_vars_fd >= 0) { close(g_vars_fd); g_vars_fd = -1; }
+    if (g_instance_fd >= 0) { close(g_instance_fd); g_instance_fd = -1; }
+    if (g_fw) { munmap(g_fw, FW_SIZE); g_fw = NULL; }
+    if (g_vars) { munmap(g_vars, VARS_SIZE); g_vars = NULL; }
+    if (g_ram) { munmap(g_ram, RAM_SIZE); g_ram = NULL; }
 }
 
 static int detect_lba_shift(void)
@@ -1588,6 +1682,50 @@ static int detect_lba_shift(void)
 int main(int argc, char **argv)
 {
     g_argv = argv;
+    /* Host panics are not validated by offline tests. Fail closed until a
+     * human explicitly authorizes a future live test. No Hypervisor call
+     * or VM file access is permitted before this check. */
+    const char *allow = getenv("GMBOX_ALLOW_VM_START");
+    if (!allow || strcmp(allow, "1")) {
+        fprintf(stderr, "Native VM start blocked: host-panic validation pending. "
+                        "GMBOX_ALLOW_VM_START=1 requires explicit authorization for a live test.\n");
+        return 1;
+    }
+    /* Refuse the known-unsafe diagnostic worker before any VM creation. */
+    if (getenv("GMBOX_NVME_ASYNC")) {
+        fprintf(stderr, "GMBOX_NVME_ASYNC is disabled: completions must run on the vCPU owner\n");
+        return 1;
+    }
+    if (atexit(vm_cleanup) != 0)
+        return 1;
+    g_instance_fd = hvf_lock_open(GMBOX_INSTANCE_LOCK_PATH, 1, 0);
+    if (g_instance_fd < 0) {
+        fprintf(stderr, "native instance lock: %s\n", strerror(errno));
+        return 1;
+    }
+    const char *disk_path = getenv("GMBOX_DISK") ? getenv("GMBOX_DISK") : DISK_PATH;
+    disk_fd = hvf_lock_open(disk_path, 0, 0);
+    if (disk_fd < 0 && (errno == EACCES || errno == EROFS))
+        disk_fd = hvf_lock_open(disk_path, 0, 1);
+    if (disk_fd < 0) {
+        fprintf(stderr, "disk open/lock: %s\n", strerror(errno));
+        return 1;
+    }
+    g_vars_fd = hvf_lock_open(getenv("GMBOX_VARS") ? getenv("GMBOX_VARS") : VARS_PATH,
+                              0, getenv("GMBOX_VARS_RO") != NULL);
+    if (g_vars_fd < 0) {
+        fprintf(stderr, "VARS open/lock: %s\n", strerror(errno));
+        return 1;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = stop_signal;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGTERM, &sa, NULL) || sigaction(SIGINT, &sa, NULL)) {
+        perror("sigaction");
+        return 1;
+    }
+
     const char *dtb_path = argc > 1 ? argv[1] : DTB_PATH;
     long watchdog_sec = 0;
     const char *wd = getenv("GMBOX_WATCHDOG_SEC");
@@ -1607,6 +1745,7 @@ int main(int argc, char **argv)
         return 1;
     }
     fail(hv_vm_create(cfg), "hv_vm_create");
+    g_vm_created = 1;
 
     hv_gic_config_t gic_cfg = hv_gic_config_create();
     if (!gic_cfg) {
@@ -1633,52 +1772,46 @@ int main(int argc, char **argv)
          "map ram");
 
     load_file(getenv("GMBOX_FW") ? getenv("GMBOX_FW") : FW_PATH, g_fw, FW_SIZE);
-    load_file(getenv("GMBOX_VARS") ? getenv("GMBOX_VARS") : VARS_PATH, g_vars, VARS_SIZE);
+    if (pread(g_vars_fd, g_vars, VARS_SIZE, 0) != (ssize_t)VARS_SIZE) {
+        fprintf(stderr, "VARS must contain %lu bytes\n", VARS_SIZE);
+        return 1;
+    }
+    g_vars_loaded = 1;
+
     load_file(dtb_path, g_ram, 1024 * 1024);
     load_file(dtb_path, (uint8_t *)g_ram + 0x10000, 1024 * 1024);
 
     /* Completing on the vCPU thread is the default: hv_gic_set_spi from a helper thread
      * can lose the interrupt while the vCPU is entering the guest (Windows then stalls). */
-    nvme_sync = getenv("GMBOX_NVME_ASYNC") == NULL;
+    nvme_sync = 1;
     if (getenv("GMBOX_NVME_DELAY_US"))
         g_nvme_delay_us = (unsigned)atoi(getenv("GMBOX_NVME_DELAY_US"));
-    if (!nvme_sync) {
-        pthread_t nt;
-        pthread_create(&nt, NULL, nvme_worker, NULL);
-    }
+
     pci_init();
     usb_init();
     fwcfg_build();
 
-    const char *disk_path = getenv("GMBOX_DISK") ? getenv("GMBOX_DISK") : DISK_PATH;
-    disk_fd = open(disk_path, O_RDWR);
-    if (disk_fd < 0)
-        disk_fd = open(disk_path, O_RDONLY);
-    if (disk_fd < 0) {
-        fprintf(stderr, "disk open failed: %s\n", strerror(errno));
-    } else {
-        struct stat st;
-        if (fstat(disk_fd, &st) == 0)
-            disk_bytes = (uint64_t)st.st_size;
-        lba_shift = detect_lba_shift();
-        printf("disk: %llu bytes, %u-byte LBAs\n",
-               (unsigned long long)disk_bytes, 1u << lba_shift);
+    struct stat disk_stat;
+    if (fstat(disk_fd, &disk_stat) < 0 || disk_stat.st_size <= 0) {
+        fprintf(stderr, "invalid disk\n");
+        return 1;
     }
+    disk_bytes = (uint64_t)disk_stat.st_size;
+    lba_shift = detect_lba_shift();
+    printf("disk: %llu bytes, %u-byte LBAs\n", (unsigned long long)disk_bytes, 1u << lba_shift);
 
     hv_vcpu_t vcpu = 0;
     hv_vcpu_exit_t *exit_info = NULL;
     fail(hv_vcpu_create(&vcpu, &exit_info, NULL), "hv_vcpu_create");
+    g_vcpu = vcpu;
+    g_vcpu_created = 1;
 
     /* GICv3 affinity routing: the redistributor registers (hv_gic_*_redistributor_reg)
      * are HV_DENIED until MPIDR_EL1 has been set explicitly; without it no PPI
      * (timers) is ever deliverable. Bit 31 is RES1; Aff0 = cpu 0. */
     fail(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MPIDR_EL1, 0x80000000ULL), "set MPIDR_EL1");
 
-    /*
-     * Keep Windows bootmgfw on its non-PMU path: with PMUVer != 0 it reads
-     * PMCR/PMCCNTR (which HVF does not expose here) and fails. QEMU's working
-     * Windows path uses pmu=off.
-     */
+    /* Preserve the native in-kernel PMU configuration used by Windows. */
     uint64_t dfr0 = 0;
     if (hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ID_AA64DFR0_EL1, &dfr0) == HV_SUCCESS) {
         /* PMUVer 1 = PMUv3: with the in-kernel GIC the framework emulates the PMU
@@ -1706,47 +1839,44 @@ int main(int argc, char **argv)
 
     if (getenv("GMBOX_STEPTRACE_ADMIN")) {
         g_admin_db_at = (unsigned)atoi(getenv("GMBOX_STEPTRACE_ADMIN"));
+        g_st_n = getenv("GMBOX_STEPTRACE") ? atoi(getenv("GMBOX_STEPTRACE")) : 0;
+    } else if (getenv("GMBOX_STEPTRACE")) {
         g_st_n = atoi(getenv("GMBOX_STEPTRACE"));
-    } else
-    if (getenv("GMBOX_STEPTRACE")) {
-        g_st_n = atoi(getenv("GMBOX_STEPTRACE"));
-        pthread_t stt;
-        pthread_create(&stt, NULL, st_thread, NULL);
+        g_step_due = host_us() + env_seconds("GMBOX_STEPTRACE_AT", 60) * 1000000;
     }
-    if (getenv("GMBOX_PCSAMPLE")) {
-        g_pcsample = 1;
-        g_pcs_vcpu = vcpu;
-        pthread_t pt;
-        pthread_create(&pt, NULL, pcs_thread, NULL);
+    g_pcsample = getenv("GMBOX_PCSAMPLE") != NULL;
+    g_pcs_vcpu = vcpu;
+    uint64_t start = host_us();
+    g_watchdog_due = watchdog_sec > 0 ? start + (uint64_t)watchdog_sec * 1000000 : 0;
+    g_sample_due = start + 5000;
+    g_fb_due = start + env_seconds("GMBOX_FB_INTERVAL", 10) * 1000000;
+    g_auto_due = start + 2000000;
+    int worker_error = hvf_worker_start(&g_control_worker, 1000, control_tick, NULL);
+    if (worker_error) {
+        fprintf(stderr, "control worker: %s\n", strerror(worker_error));
+        return 1;
     }
-    if (getenv("GMBOX_AUTOENTER")) {
-        pthread_t aet;
-        pthread_create(&aet, NULL, autoenter_thread, NULL);
-    }
-    if (getenv("GMBOX_FB_DUMP")) {
-        pthread_t fbt;
-        pthread_create(&fbt, NULL, fb_thread, NULL);
-    }
-    pthread_t wd_thread;
-    if (watchdog_sec > 0)
-        pthread_create(&wd_thread, NULL, watchdog, (void *)watchdog_sec);
 
-    for (;;) {
+    int run_failed = 0;
+    while (!g_stop_signal) {
         hv_return_t r = hv_vcpu_run(vcpu);
         if (r != HV_SUCCESS) {
             fprintf(stderr, "hv_vcpu_run=0x%x\n", (unsigned)r);
+            run_failed = 1;
             break;
         }
         if (!exit_info) {
             fprintf(stderr, "no exit info\n");
+            run_failed = 1;
             break;
         }
 
-        if (g_usb_tick && exit_info->reason == HV_EXIT_REASON_CANCELED && !g_watchdog_fired) {
-            g_usb_tick = 0;
+        if (__atomic_exchange_n(&g_tick_pending, 0, __ATOMIC_ACQUIRE)) {
             usb_tick();
-            continue;
+            owner_tasks();
         }
+        if (g_stop_signal || __atomic_load_n(&g_kick_failed, __ATOMIC_ACQUIRE))
+            break;
         if (g_watchdog_fired)
             exit_info->reason = HV_EXIT_REASON_CANCELED;
         if (exit_info->reason == HV_EXIT_REASON_CANCELED && g_st_arm && !g_watchdog_fired) {
@@ -1754,14 +1884,8 @@ int main(int argc, char **argv)
             st_begin(vcpu);
             continue;
         }
-        if (exit_info->reason == HV_EXIT_REASON_CANCELED && g_pcsample && !g_watchdog_fired) {
-            uint64_t spc = 0, scp = 0;
-            hv_vcpu_get_reg(vcpu, HV_REG_PC, &spc);
-            hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &scp);
-            pcs_add(spc, scp);
-            { uint64_t e1=0,l1=0,f1=0; hv_vcpu_get_sys_reg(vcpu,HV_SYS_REG_ESR_EL1,&e1); hv_vcpu_get_sys_reg(vcpu,HV_SYS_REG_ELR_EL1,&l1); hv_vcpu_get_sys_reg(vcpu,HV_SYS_REG_FAR_EL1,&f1); exs_add(e1,l1,f1); }
+        if (exit_info->reason == HV_EXIT_REASON_CANCELED && !g_watchdog_fired)
             continue;
-        }
         if (exit_info->reason == HV_EXIT_REASON_CANCELED) {
             uint64_t pc = 0;
             hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc);
@@ -1810,6 +1934,7 @@ int main(int argc, char **argv)
         }
         if (exit_info->reason != HV_EXIT_REASON_EXCEPTION) {
             fprintf(stderr, "reason=%u\n", (unsigned)exit_info->reason);
+            run_failed = 1;
             break;
         }
 
@@ -1847,12 +1972,18 @@ int main(int argc, char **argv)
                 (unsigned long long)ec, (unsigned long long)esr,
                 (unsigned long long)exit_info->exception.physical_address);
         dump_abort(vcpu, exit_info);
+        run_failed = 1;
         break;
     }
 
-    hv_vcpu_destroy(vcpu);
-    hv_vm_destroy();
-    if (disk_fd >= 0)
-        close(disk_fd);
-    return 0;
+    vm_cleanup();
+    if (g_reboot_requested && !g_cleanup_failed && !g_stop_signal) {
+        execv(g_argv[0], g_argv);
+        perror("execv");
+        return 1;
+    }
+    if (g_stop_signal)
+        return 128 + g_stop_signal;
+    return (run_failed || g_cleanup_failed || g_watchdog_fired ||
+            __atomic_load_n(&g_kick_failed, __ATOMIC_ACQUIRE)) ? 1 : 0;
 }

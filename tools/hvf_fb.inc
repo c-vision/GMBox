@@ -32,6 +32,8 @@ static int fb_dump_bmp(const char *path)
     if (!g_fb.valid || g_fb.width > 8192 || g_fb.height > 8192)
         return -1;
     uint32_t w = g_fb.width, h = g_fb.height, stride = g_fb.stride ? g_fb.stride : w * 4;
+    if (stride < w * 4)
+        return -1;
     const uint8_t *src = gpa(g_fb.addr, (uint64_t)stride * h);
     if (!src)
         return -1;
@@ -54,20 +56,16 @@ static int fb_dump_bmp(const char *path)
     return 0;
 }
 
-static void *fb_thread(void *arg)
+static void fb_snapshot(void)
 {
-    (void)arg;
     const char *path = getenv("GMBOX_FB_DUMP");
-    const char *iv = getenv("GMBOX_FB_INTERVAL");
-    unsigned secs = iv ? (unsigned)atoi(iv) : 10;
-    for (;;) {
-        sleep(secs ? secs : 10);
-        char tmp[1024];
-        snprintf(tmp, sizeof tmp, "%s.tmp", path);
-        if (fb_dump_bmp(tmp) == 0)
-            rename(tmp, path);
-    }
-    return NULL;
+    if (!path || !*path)
+        return;
+    char tmp[1024];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp)
+        return;
+    if (fb_dump_bmp(tmp) == 0)
+        rename(tmp, path);
 }
 
 /*
@@ -76,16 +74,16 @@ static void *fb_thread(void *arg)
  * replaces a missing keyboard device while the VM disk still carries a failed
  * boot status.
  */
-extern volatile int g_uart_inject;
-static void *autoenter_thread(void *arg)
+extern int g_uart_inject;
+static void autoenter_poll(void)
 {
-    (void)arg;
-    int last = 0;
-    for (;;) {
-        sleep(2);
-        if (!g_fb.valid)
+    static int last;
+    do {
+        if (!g_fb.valid || g_fb.width < 16 || g_fb.height < 12 || g_fb.width > 8192 || g_fb.height > 8192)
             continue;
         uint32_t w = g_fb.width, h = g_fb.height, stride = g_fb.stride ? g_fb.stride : w * 4;
+        if (stride < w * 4)
+            return;
         const uint8_t *src = gpa(g_fb.addr, (uint64_t)stride * h);
         if (!src)
             continue;
@@ -104,6 +102,5 @@ static void *autoenter_thread(void *arg)
         } else if (blue * 10 <= n * 7) {
             last = 0;
         }
-    }
-    return NULL;
+    } while (0);
 }

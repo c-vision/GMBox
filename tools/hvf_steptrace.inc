@@ -8,15 +8,6 @@ static int g_st_n, g_st_arm, g_st_active;
 static uint64_t *g_st_pc;
 static int g_st_left, g_st_cnt;
 
-static void *st_thread(void *arg)
-{
-    (void)arg;
-    const char *at = getenv("GMBOX_STEPTRACE_AT");
-    sleep(at ? (unsigned)atoi(at) : 60);
-    g_st_arm = 1;
-    hv_vcpus_exit(&g_vcpu, 1);
-    return NULL;
-}
 
 static void st_begin(hv_vcpu_t vcpu)
 {
