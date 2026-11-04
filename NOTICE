@@ -17,7 +17,8 @@ limitations under the License.
 THIRD-PARTY ATTRIBUTIONS (Apache-2.0, Section 4)
 --------------------------------------------------------------------------------
 
-(none at the moment; update when third-party dependencies are added)
+TianoCore EDK2 firmware: BSD-2-Clause-Patent.
+See tools/firmware/LICENSE.txt (also included in the distributed app).
 
 Note: the EDK2 firmware images under tools/firmware/ are built from TianoCore EDK2
 (BSD-2-Clause-Patent) and are distributed under their own licence; they are not

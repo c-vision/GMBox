@@ -3,6 +3,8 @@
 #include "util.h"
 #include "vmdk.h"
 #include "vz.h"
+#include "library.h"
+#include "runtime.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -29,6 +31,7 @@ static void usage(FILE *out)
             "GMBox %s - macchine virtuali Windows/Linux su Apple silicon\n"
             "\n"
             "Uso:\n"
+            "  vmfc library [--dir CARTELLA]  libreria e configurazione grafica\n"
             "  vmfc list   [--dir CARTELLA] [--filter TESTO] [--tag TAG]\n"
             "  vmfc create [NOME] [--wizard] [opzioni]\n"
             "  vmfc start  NOME [opzioni]\n"
@@ -1399,20 +1402,34 @@ int main(int argc, char **argv)
     char root[PATH_MAX];
     vm_default_root(root, sizeof(root));
 
-    if (argc < 2) {
-        usage(stderr);
-        return 2;
+    if (argc < 2) return gm_library_run(root,argv[0]);
+    if(!strcmp(argv[1],"runtime-check")) {
+        gm_runtime runtime;char error[512];if(gm_runtime_resolve(argv[0],&runtime,error,sizeof error)){fprintf(stderr,"%s\n",error);return 1;}
+        printf("engine=%s\nassets=%s\nfirmware=%s\ndtb=%s\n",runtime.native,runtime.assets,runtime.firmware,runtime.dtb);return 0;
     }
+    if(!strcmp(argv[1],"console")) {
+        if(argc!=4 && argc!=6)return 2;
+        char *args[6]={argv[0],argv[2],argv[3],NULL,NULL,NULL};
+        if(argc==6){args[3]=argv[4];args[4]=argv[5];}
+        return gm_console_run(argc-1,args);
+    }
+    if(!strcmp(argv[1],"run-bundle"))return argc==3?gm_run_bundle(argv[2]):2;
+
     if (!strcmp(argv[1], "help") || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
         usage(stdout);
         return 0;
     }
     if (!strcmp(argv[1], "version") || !strcmp(argv[1], "--version")) {
         printf("GMBox %s\n", VMFC_VERSION);
-        printf("Virtualization.framework, macOS 14+\n");
+        printf("Native HVF (Windows) / Virtualization.framework (Linux), macOS 15+\n");
         return 0;
     }
 
+    if(!strcmp(argv[1],"library")) {
+        if(argc==4 && !strcmp(argv[2],"--dir"))snprintf(root,sizeof root,"%s",argv[3]);
+        else if(argc!=2)return 2;
+        return gm_library_run(root,argv[0]);
+    }
     const char *cmd = argv[1];
     int rest_argc = argc - 2;
     char **rest = argv + 2;

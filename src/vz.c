@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE
 #include "vz.h"
+#include "i18n.h"
 #include "objc_util.h"
 #include "util.h"
 
@@ -43,8 +44,8 @@ static void show_alert(const char *title, const char *info)
     id alert = o_init("NSAlert");
     if (!alert)
         return;
-    o_vmsg1(alert, "setMessageText:", o_str(title));
-    o_vmsg1(alert, "setInformativeText:", o_str(info));
+    o_vmsg1(alert, "setMessageText:", o_str(gm_tr(title)));
+    o_vmsg1(alert, "setInformativeText:", o_str(gm_tr(info)));
     o_vmsg1(alert, "addButtonWithTitle:", o_str("OK"));
     ((long(*)(id, SEL))objc_msgSend)(alert, o_sel("runModal"));
 }
@@ -119,7 +120,7 @@ static void guest_did_stop(id self, SEL _cmd, id vm)
         return;
     }
     if (g_window)
-        o_vmsg1(g_window, "setTitle:", o_str("VM arrestata - GMBox"));
+        o_vmsg1(g_window, "setTitle:", o_str(gm_tr("VM arrestata - GMBox")));
     if (g_cfg && !g_cfg->iso[0]) {
         show_alert("Macchina virtuale arrestata",
                    "Nessun sistema operativo avviabile. Scegli un'immagine ISO "
@@ -361,7 +362,7 @@ static id make_menu_item(const char *title, const char *action, const char *key,
 {
     id item = ((id(*)(id, SEL, id, SEL, id))objc_msgSend)(
         o_alloc("NSMenuItem"), o_sel("initWithTitle:action:keyEquivalent:"),
-        o_str(title), action ? o_sel(action) : (SEL)0, o_str(key));
+        o_str(gm_tr(title)), action ? o_sel(action) : (SEL)0, o_str(key));
     if (target)
         o_vmsg1(item, "setTarget:", target);
     return item;
@@ -387,7 +388,7 @@ static void build_menus(void)
     o_vmsg1(menubar, "addItem:", vm_item);
     id vm_menu = o_init("NSMenu");
     o_vmsg1(vm_item, "setSubmenu:", vm_menu);
-    o_vmsg1(vm_item, "setTitle:", o_str("Macchina virtuale"));
+    o_vmsg1(vm_item, "setTitle:", o_str(gm_tr("Macchina virtuale")));
     o_vmsg1(vm_menu, "addItem:", make_menu_item("Avvia", "startVM:", "r", g_controller));
     o_vmsg1(vm_menu, "addItem:", make_menu_item("Pausa", "pauseVM:", "p", g_controller));
     o_vmsg1(vm_menu, "addItem:", make_menu_item("Riprendi", "resumeVM:", "o", g_controller));
@@ -400,7 +401,7 @@ static void build_menus(void)
     o_vmsg1(menubar, "addItem:", win_item);
     id win_menu = o_init("NSMenu");
     o_vmsg1(win_item, "setSubmenu:", win_menu);
-    o_vmsg1(win_item, "setTitle:", o_str("Finestra"));
+    o_vmsg1(win_item, "setTitle:", o_str(gm_tr("Finestra")));
     o_vmsg1(win_menu, "addItem:",
             make_menu_item("Schermo intero", "toggleFullScreen:", "f", NULL));
     o_vmsg1(win_menu, "addItem:", make_menu_item("Riduci a icona", "performMiniaturize:", "m", NULL));
@@ -554,7 +555,7 @@ static id build_configuration(vm_config *cfg, char *errbuf, size_t errlen)
     o_vmsg1(net, "setMACAddress:", mac);
     o_vmsg1(net, "setAttachment:", o_init("VZNATNetworkDeviceAttachment"));
     id net_arr[1] = {net};
-    o_vmsg1(conf, "setNetworkDevices:", o_array(net_arr, 1));
+    o_vmsg1(conf, "setNetworkDevices:", o_array(net_arr, cfg->network_enabled ? 1 : 0));
 
     id scanout = ((id(*)(id, SEL, long, long))objc_msgSend)(
         o_alloc("VZVirtioGraphicsScanoutConfiguration"),

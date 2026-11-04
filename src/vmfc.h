@@ -5,7 +5,7 @@
 #include <sys/types.h>
 #include <limits.h>
 
-#define VMFC_VERSION "0.1.0"
+#define VMFC_VERSION "0.2.0"
 #define VMFC_BUNDLE_EXT ".vmfc"
 #define VMFC_DEFAULT_GUEST "arm-windows11-64"
 #define VMFC_DEFAULT_MEMORY_MIB 4096ULL
@@ -26,6 +26,7 @@ typedef struct vm_config {
     char drivers[PATH_MAX];
     char shared_dir[PATH_MAX];
     int shared_readonly;
+    int network_enabled;
     uint64_t memory_mib;
     uint32_t cpus;
     uint64_t disk_mib;

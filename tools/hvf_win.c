@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/sysctl.h>
 #include "hvf_host.h"
 #include <mach/mach_time.h>
 #include <libkern/OSCacheControl.h>
@@ -31,7 +32,9 @@
 #define VARS_IPA    0x04000000UL
 #define VARS_SIZE   (64UL * 1024 * 1024)
 #define RAM_IPA     0x40000000UL
-#define RAM_SIZE    (8UL * 1024 * 1024 * 1024)
+static uint64_t g_ram_size=8ULL*1024*1024*1024;
+#define RAM_SIZE g_ram_size
+#include "hvf_memory.h"
 #define DTB_IPA     (RAM_IPA + 0x10000UL)
 
 #define GICD_IPA    0x08000000UL
@@ -48,13 +51,19 @@
 #define FWCFG_SIZE  0x00000018UL
 #define NVME_INTID  36u /* GIC SPI 4: DTB interrupt-map slot 1 INTA */
 
-#define FW_PATH     "/Users/gaetano/Documents/Projects/GMBox/tools/firmware/edk2-aarch64-gmbox-pci2-boot-code.fd"
-#define VARS_PATH   "/Users/gaetano/Documents/Virtual Machines/Windows 11 Pro/Windows 11 Pro GMBox/Windows 11 Pro.vmfc/vars.fd"
-#define DISK_PATH   "/Users/gaetano/Documents/Virtual Machines/Windows 11 Pro/Windows 11 Pro GMBox/Windows 11 Pro.vmfc/disk.raw"
-#define DTB_PATH    "/Users/gaetano/Documents/Projects/GMBox/tools/qemu-virt-nvme-gic3-flash.dtb"
-#ifndef GMBOX_INSTANCE_LOCK_PATH
-#define GMBOX_INSTANCE_LOCK_PATH "/Users/gaetano/Documents/Virtual Machines/.gmbox-hvf.lock"
+#define FW_PATH     "tools/firmware/edk2-aarch64-gmbox-pci2-boot-code.fd"
+#define DTB_PATH    "tools/qemu-virt-nvme-gic3-flash.dtb"
+static const char *instance_lock_path(void)
+{
+#ifdef GMBOX_INSTANCE_LOCK_PATH
+    return GMBOX_INSTANCE_LOCK_PATH; /* isolated offline test fixture */
+#else
+    static char path[4096];const char *home=getenv("HOME");
+    if(!home || home[0]!='/' || snprintf(path,sizeof path,"%s/Documents/Virtual Machines/.gmbox-hvf.lock",home)>=(int)sizeof path)return NULL;
+    return path;
 #endif
+}
+
 
 #define NVME_QMAX   16
 #define NVME_QSIZE  64
@@ -828,7 +837,9 @@ static uint64_t nvme_read_i(uint64_t off, int size)
     case 0x001c: v = nvme_csts; break;
     case 0x0024: v = nvme_aqa; break;
     case 0x0028: v = nvme_asq; break;
+    case 0x002c: v = nvme_asq >> 32; break;
     case 0x0030: v = nvme_acq; break;
+    case 0x0034: v = nvme_acq >> 32; break;
     default:
         if (off >= 0x1000 && off < 0x1000 + NVME_QMAX * 8) {
             uint32_t qid = (uint32_t)(off - 0x1000) / 8;
@@ -868,8 +879,14 @@ static void nvme_write_i(uint64_t off, uint64_t value, int size)
     case 0x000c: nvme_intms |= (uint32_t)value; nvme_update_irq(); break;
     case 0x0010: nvme_intms &= ~(uint32_t)value; nvme_update_irq(); break;
     case 0x0024: nvme_aqa = value; break;
-    case 0x0028: nvme_asq = value; break;
-    case 0x0030: nvme_acq = value; break;
+    /* UEFI uses two 32-bit MMIO writes for these 64-bit queue addresses.
+     * Keeping both halves is essential when firmware allocates above 4 GiB. */
+    case 0x0028: nvme_asq = size==8 ? value : (nvme_asq & 0xffffffff00000000ULL) | value; break;
+    case 0x002c: nvme_asq = (nvme_asq & 0xffffffffULL) | (value << 32); break;
+
+    case 0x0030: nvme_acq = size==8 ? value : (nvme_acq & 0xffffffff00000000ULL) | value; break;
+    case 0x0034: nvme_acq = (nvme_acq & 0xffffffffULL) | (value << 32); break;
+
     default:
         if (off >= 0x1000 && off < 0x1000 + NVME_QMAX * 8) {
             uint32_t qid = (uint32_t)(off - 0x1000) / 8;
@@ -952,9 +969,13 @@ static void fwcfg_build(void)
         fprintf(stderr, "hw-info: %u bytes at sel 0x20\n", fw_sizes[0]);
     }
 
-    fw_sizes[1] = (uint32_t)load_blob("/Users/gaetano/Documents/Projects/GMBox/tools/acpi_tables.bin", fw_data[1], sizeof(fw_data[1]));
-    fw_sizes[2] = (uint32_t)load_blob("/Users/gaetano/Documents/Projects/GMBox/tools/acpi_rsdp.bin", fw_data[2], sizeof(fw_data[2]));
-    fw_sizes[3] = (uint32_t)load_blob("/Users/gaetano/Documents/Projects/GMBox/tools/acpi_loader.bin", fw_data[3], sizeof(fw_data[3]));
+    const char *assets=getenv("GMBOX_ASSET_DIR");if(!assets)assets="tools";
+    const char *names[]={"acpi_tables.bin","acpi_rsdp.bin","acpi_loader.bin"};
+    for(int i=0;i<3;i++) {
+        char path[4096];if(snprintf(path,sizeof path,"%s/%s",assets,names[i])>=(int)sizeof path)exit(1);
+        fw_sizes[i+1]=(uint32_t)load_blob(path,fw_data[i+1],sizeof fw_data[i+1]);
+        if(!fw_sizes[i+1]){fprintf(stderr,"Missing native firmware data: %s\n",path);exit(1);}
+    }
     fw_sizes[4] = 28; /* etc/ramfb: RAMFBCfg, written by the guest */
 
     fw_dir[3] = FW_FILES;
@@ -1707,14 +1728,36 @@ int main(int argc, char **argv)
         fprintf(stderr, "GMBOX_NVME_ASYNC is disabled: completions must run on the vCPU owner\n");
         return 1;
     }
+    if(getenv("GMBOX_MEMORY_MIB")) {
+        const char *value=getenv("GMBOX_MEMORY_MIB");char *end;
+        unsigned long long mib=strtoull(value,&end,10);
+        if(!*value || *end || mib<4096 || mib>32768 || mib%256) {
+            fprintf(stderr,"GMBOX_MEMORY_MIB must be 4096..32768 in 256 MiB steps\n");return 1;
+        }
+        uint64_t physical=0;size_t physical_len=sizeof physical;
+        if(sysctlbyname("hw.memsize",&physical,&physical_len,NULL,0)==0 && mib*1048576>physical*3/4) {
+            fprintf(stderr,"Requested VM memory leaves too little RAM for the host\n");return 1;
+        }
+        g_ram_size=mib*1048576;
+
+    }
+    if(getenv("GMBOX_CPUS") && strcmp(getenv("GMBOX_CPUS"),"1")) {
+        fprintf(stderr,"Native Windows currently supports one vCPU\n");return 1;
+    }
     if (atexit(vm_cleanup) != 0)
         return 1;
-    g_instance_fd = hvf_lock_open(GMBOX_INSTANCE_LOCK_PATH, 1, 0);
+    const char *instance_path=instance_lock_path();
+    if(!instance_path){fprintf(stderr,"HOME must identify the current user\n");return 1;}
+    g_instance_fd = hvf_lock_open(instance_path, 1, 0);
     if (g_instance_fd < 0) {
         fprintf(stderr, "native instance lock: %s\n", strerror(errno));
         return 1;
     }
-    const char *disk_path = getenv("GMBOX_DISK") ? getenv("GMBOX_DISK") : DISK_PATH;
+    const char *disk_path=getenv("GMBOX_DISK"),*vars_path=getenv("GMBOX_VARS");
+    if(!disk_path || !vars_path || disk_path[0]!='/' || vars_path[0]!='/') {
+        fprintf(stderr,"Explicit absolute GMBOX_DISK and GMBOX_VARS paths are required\n");return 1;
+    }
+
     disk_fd = hvf_lock_open(disk_path, 0, 0);
     if (disk_fd < 0 && (errno == EACCES || errno == EROFS))
         disk_fd = hvf_lock_open(disk_path, 0, 1);
@@ -1722,7 +1765,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "disk open/lock: %s\n", strerror(errno));
         return 1;
     }
-    g_vars_fd = hvf_lock_open(getenv("GMBOX_VARS") ? getenv("GMBOX_VARS") : VARS_PATH,
+    g_vars_fd = hvf_lock_open(vars_path,
                               0, getenv("GMBOX_VARS_RO") != NULL);
     if (g_vars_fd < 0) {
         fprintf(stderr, "VARS open/lock: %s\n", strerror(errno));
@@ -1737,7 +1780,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    const char *dtb_path = argc > 1 ? argv[1] : DTB_PATH;
+    const char *dtb_path = argc > 1 ? argv[1] : (getenv("GMBOX_DTB") ? getenv("GMBOX_DTB") : DTB_PATH);
     long watchdog_sec = 0;
     const char *wd = getenv("GMBOX_WATCHDOG_SEC");
     if (wd && *wd)
@@ -1791,6 +1834,12 @@ int main(int argc, char **argv)
 
     load_file(dtb_path, g_ram, 1024 * 1024);
     load_file(dtb_path, (uint8_t *)g_ram + 0x10000, 1024 * 1024);
+
+    if(hvf_dtb_memory(g_ram,1024*1024,RAM_SIZE) ||
+       hvf_dtb_memory((uint8_t*)g_ram+0x10000,1024*1024,RAM_SIZE)) {
+        fprintf(stderr,"Unsupported DTB memory layout; VM boot cancelled\n");return 1;
+    }
+    printf("memory: %llu MiB, 1 vCPU\n",(unsigned long long)(RAM_SIZE/1048576));
 
     /* Completing on the vCPU thread is the default: hv_gic_set_spi from a helper thread
      * can lose the interrupt while the vCPU is entering the guest (Windows then stalls). */

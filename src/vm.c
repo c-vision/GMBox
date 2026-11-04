@@ -41,6 +41,7 @@ void vm_config_init(vm_config *cfg)
     memset(cfg, 0, sizeof(*cfg));
     cfg->memory_mib = VMFC_DEFAULT_MEMORY_MIB;
     cfg->cpus = VMFC_DEFAULT_CPUS;
+    cfg->network_enabled = 1;
     cfg->disk_mib = VMFC_DEFAULT_DISK_MIB;
     snprintf(cfg->guest_os, sizeof(cfg->guest_os), "%s", VMFC_DEFAULT_GUEST);
     snprintf(cfg->mac, sizeof(cfg->mac), "00:50:56:%02x:%02x:%02x",
@@ -229,6 +230,8 @@ int vm_load(const char *bundle, vm_config *cfg)
         snprintf(cfg->drivers, sizeof(cfg->drivers), "%s", v);
         free(v);
     }
+    v = vmx_lookup(text,"ethernet0.present");
+    if(v){cfg->network_enabled=!str_ieq(v,"FALSE");free(v);}
     v = vmx_lookup(text, "ethernet0.address");
     if (v) {
         snprintf(cfg->mac, sizeof(cfg->mac), "%s", v);
@@ -326,7 +329,7 @@ int vm_save(const vm_config *cfg)
     fprintf(f, "sata0:2.present = \"%s\"\n", cfg->drivers[0] ? "TRUE" : "FALSE");
     fprintf(f, "%s\n", "sata0:2.deviceType = \"cdrom-image\"");
     fprintf(f, "sata0:2.fileName = \"%s\"\n", esc_drivers);
-    fprintf(f, "%s\n", "ethernet0.present = \"TRUE\"");
+    fprintf(f, "ethernet0.present = \"%s\"\n", cfg->network_enabled ? "TRUE" : "FALSE");
     fprintf(f, "%s\n", "ethernet0.connectionType = \"nat\"");
     fprintf(f, "%s\n", "ethernet0.virtualDev = \"virtio\"");
     fprintf(f, "%s\n", "ethernet0.addressType = \"static\"");

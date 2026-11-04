@@ -2,6 +2,7 @@ CC ?= clang
 APP := build/GMBox.app
 BIN := $(APP)/Contents/MacOS/vmfc
 CLI := build/vmfc
+HVF_WIN := build/hvf_win
 HVF_PROBE := build/hvf_pmu_probe
 HVF_MINI := build/hvf_mini
 HVF_GIC := build/hvf_gic
@@ -11,20 +12,32 @@ HDR := $(wildcard src/*.h)
 CFLAGS := -std=c99 -O2 -g -Wall -Wextra -Wno-unused-parameter -fblocks \
           -mmacosx-version-min=14.0 -Isrc
 LDFLAGS := -framework Cocoa -framework Foundation -framework Virtualization
+NATIVE_ASSETS := tools/firmware/edk2-aarch64-gmbox-pci2-boot-code.fd \
+                 tools/qemu-virt-nvme-gic3-flash.dtb tools/acpi_tables.bin \
+                 tools/acpi_rsdp.bin tools/acpi_loader.bin tools/firmware/LICENSE.txt
+VERSION := $(shell awk '/VMFC_VERSION/ {gsub(/"/,"",$$3); print $$3; exit}' src/vmfc.h)
+
 
 .PHONY: all clean run smoke sign hvf-probe hvf-mini hvf-gic hvf-edk2
 
-all: $(CLI)
+all: $(CLI) $(HVF_WIN)
 
-$(BIN): $(SRC) $(HDR) resources/Info.plist resources/entitlements.plist
+$(BIN): $(SRC) $(HDR) tools/hvf_view.c tools/hvf_pointer.h resources/Info.plist resources/entitlements.plist $(HVF_WIN) $(NATIVE_ASSETS)
 	@mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
-	$(CC) $(CFLAGS) -o $(BIN) $(SRC) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $(BIN).new $(SRC) $(LDFLAGS)
+	mv $(BIN).new $(BIN)
 	cp resources/Info.plist $(APP)/Contents/Info.plist
+	@mkdir -p $(APP)/Contents/Resources/Native
+	cp $(NATIVE_ASSETS) $(APP)/Contents/Resources/Native/
+	cp $(HVF_WIN) $(APP)/Contents/MacOS/hvf_win.new
+	mv $(APP)/Contents/MacOS/hvf_win.new $(APP)/Contents/MacOS/hvf_win
+
 	codesign --force --sign - --entitlements resources/entitlements.plist $(APP)
 
 $(CLI): $(BIN)
-	cp $(BIN) $(CLI)
-	codesign --force --sign - --entitlements resources/entitlements.plist $(CLI)
+	cp $(BIN) $(CLI).new
+	codesign --force --sign - --entitlements resources/entitlements.plist $(CLI).new
+	mv $(CLI).new $(CLI)
 
 run: all
 	./$(CLI)
@@ -64,13 +77,14 @@ hvf-edk2:
 	    -framework Hypervisor -pthread -o $(HVF_EDK2) tools/hvf_edk2.c
 	codesign --force --sign - --entitlements tools/hvf.entitlements $(HVF_EDK2)
 
-HVF_WIN := build/hvf_win
-
-hvf-win:
+$(HVF_WIN): tools/hvf_win.c $(wildcard tools/*.inc tools/hvf_*.h) tools/hvf.entitlements
 	@mkdir -p build
 	$(CC) -std=c99 -O2 -g -Wall -Wextra -mmacosx-version-min=15.0 \
-	    -framework Hypervisor -pthread -o $(HVF_WIN) tools/hvf_win.c
-	codesign --force --sign - --entitlements tools/hvf.entitlements $(HVF_WIN)
+	    -framework Hypervisor -pthread -o $(HVF_WIN).new tools/hvf_win.c
+	codesign --force --sign - --entitlements tools/hvf.entitlements $(HVF_WIN).new
+	mv $(HVF_WIN).new $(HVF_WIN)
+
+hvf-win: $(HVF_WIN)
 
 dtb:
 	dtc -I dts -O dtb -o tools/qemu-virt-nvme-gic3.dtb tools/qemu-virt-nvme-gic3.dts
@@ -87,3 +101,9 @@ acpi:
 	build/acpi_build
 
 .PHONY: acpi
+
+# Self-contained app archive, without debug bundles or any VM/user data.
+release: all
+	/bin/sh tools/package-release.sh "$(VERSION)"
+
+.PHONY: release

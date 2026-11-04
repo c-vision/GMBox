@@ -46,6 +46,10 @@ env -i TMPDIR="$W" PATH=/usr/bin:/bin "$W/cleanup"
 cc -std=c99 -O2 -Wall -Wextra -Werror -pthread -mmacosx-version-min=15.0 \
   "$ROOT/tests/hvf_usb_descriptor_mock.c" "$ROOT/tests/hvf_entry_mock.c" "$W/stubs.S" -o "$W/usb-descriptors"
 env -i TMPDIR="$W" PATH=/usr/bin:/bin "$W/usb-descriptors"
+cc -std=c99 -O2 -Wall -Wextra -Werror -pthread -mmacosx-version-min=15.0 \
+  "$ROOT/tests/hvf_nvme_address_mock.c" "$ROOT/tests/hvf_entry_mock.c" "$W/stubs.S" -o "$W/nvme-address"
+env -i TMPDIR="$W" PATH=/usr/bin:/bin "$W/nvme-address"
+
 
 
 cc -std=c99 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -g \

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -67,6 +68,11 @@ static int same_process(pid_t pid,const struct proc_bsdinfo *expected)
            now.pbi_start_tvsec==expected->pbi_start_tvsec &&
            now.pbi_start_tvusec==expected->pbi_start_tvusec;
 }
+static long console_should_terminate(id self,SEL cmd,id application)
+{
+    (void)self;(void)cmd;(void)application;stopping=1;
+    return 0; /* let the owner loop stop/join its VMM before exiting */
+}
 static int cursor_hidden;
 static void host_cursor(int hide)
 {
@@ -99,13 +105,21 @@ int main(int argc,char **argv)
     snprintf(log,sizeof log,"%s/boot.log",argv[2]);
     snprintf(disk,sizeof disk,"%s/disk.raw",argv[2]);
     snprintf(vars,sizeof vars,"%s/vars.fd",argv[2]);
-    if (!attach && mkfifo(fifo,0600)<0) { perror("mkfifo");return 1; }
+    int console_lock=-1;
+    if(!attach) {
+        char lockpath[4096];snprintf(lockpath,sizeof lockpath,"%s/.gmbox.console.lock",argv[2]);
+        console_lock=open(lockpath,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+        if(console_lock<0 || flock(console_lock,LOCK_EX|LOCK_NB)<0){perror("console already active");return 1;}
+        struct stat st;
+        if(lstat(fifo,&st)==0){if(!S_ISFIFO(st.st_mode)){fprintf(stderr,"Input path is not a FIFO\n");return 1;}if(unlink(fifo))return 1;}
+        if(mkfifo(fifo,0600)<0){perror("mkfifo");return 1;}
+    }
     int fd=open(fifo,O_RDWR|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
-    int lf=attach?-1:open(log,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
-    if (fd<0 || (!attach && lf<0)) { perror("open session");return 1; }
-    if(!attach)unlink(bmp); /* A new session must never display an old guest frame. */
+    int lf=attach?-1:open(log,O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW,0600);
+    if(fd<0 || (!attach && lf<0)){perror("open session");return 1;}
+    if(!attach){unlink(bmp);dprintf(lf,"\n--- GMBox console start pid=%ld ---\n",(long)getpid());}
     setenv("GMBOX_INPUT",fifo,1);setenv("GMBOX_FB_DUMP",bmp,1);
-    setenv("GMBOX_FB_INTERVAL_MS","33",1);setenv("GMBOX_DISK",disk,1);setenv("GMBOX_VARS",vars,1);
+    if(!getenv("GMBOX_FB_INTERVAL_MS"))setenv("GMBOX_FB_INTERVAL_MS","33",1);setenv("GMBOX_DISK",disk,1);setenv("GMBOX_VARS",vars,1);
     /* Launch before initializing AppKit: fork never inherits its runtime threads. */
     pid_t old_owner=0,child;
     struct proc_bsdinfo identity={0},owner_identity={0};
@@ -132,12 +146,19 @@ int main(int argc,char **argv)
     void *pool=objc_autoreleasePoolPush();
     id app=o_msg0(o_cls("NSApplication"),"sharedApplication");
     o_set_long(app,"setActivationPolicy:",0);
+    Class delegate_cls=objc_allocateClassPair((Class)o_cls("NSObject"),"GMBoxConsoleDelegate",0);
+    class_addMethod(delegate_cls,o_sel("applicationShouldTerminate:"),(IMP)console_should_terminate,"q@:@");
+    objc_registerClassPair(delegate_cls);
+    id delegate=o_init("GMBoxConsoleDelegate");o_vmsg1(app,"setDelegate:",delegate);
+
     id window=((id(*)(id,SEL,vmfc_rect,unsigned long,unsigned long,BOOL))objc_msgSend)(
         o_alloc("NSWindow"),o_sel("initWithContentRect:styleMask:backing:defer:"),
         (vmfc_rect){0,0,800,600},7UL,2UL,NO);
     o_set_bool(window,"setReleasedWhenClosed:",NO);
     o_set_bool(window,"setAcceptsMouseMovedEvents:",YES);
-    o_vmsg1(window,"setTitle:",o_str("Windows 11 — GMBox HVF · chiudi per arrestare la VM"));
+    char title[320];snprintf(title,sizeof title,"%s — GMBox HVF · %s",getenv("GMBOX_VM_NAME")?getenv("GMBOX_VM_NAME"):"Windows 11",getenv("GMBOX_LANGUAGE") && !strcmp(getenv("GMBOX_LANGUAGE"),"it")?"chiudi per arrestare la VM":"close to stop the VM");
+    o_vmsg1(window,"setTitle:",o_str(title));
+
     id view=((id(*)(id,SEL,vmfc_rect))objc_msgSend)(o_alloc("NSImageView"),o_sel("initWithFrame:"),(vmfc_rect){0,0,800,600});
     o_set_long(view,"setImageScaling:",1); /* scale axes independently; fixed console size */
     o_vmsg1(window,"setContentView:",view);o_vmsg0(window,"center");
@@ -149,6 +170,9 @@ int main(int argc,char **argv)
         if(!same_process(child,&identity) || !same_process(old_owner,&owner_identity) || kill(old_owner,SIGKILL)<0)return 1;
         fprintf(stderr,"console attached to unchanged VMM pid=%d\n",child);
     }
+    char pidpath[4096];snprintf(pidpath,sizeof pidpath,"%s/.gmbox.console.pid",argv[2]);
+    int pf=open(pidpath,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(pf>=0){dprintf(pf,"%ld\n",(long)getpid());close(pf);}
     time_t last=0;long lastns=0;int status=0;int reaped=0;
     while (!stopping && o_bool(window,"isVisible")) {
         void *p=objc_autoreleasePoolPush();
@@ -200,7 +224,7 @@ int main(int argc,char **argv)
         for(int i=0;i<100;i++) {if((!attach && waitpid(child,&status,WNOHANG)==child) || (attach && !same_process(child,&identity))){reaped=1;break;}usleep(100000);}
     }
     fprintf(stderr,"VMM child %d %s, status=%d\n",child,reaped?"stopped":"still stopping; no forced kill",status);
-    close(fd);if(reaped)unlink(fifo);
+    unlink(pidpath);close(fd);if(reaped)unlink(fifo);if(console_lock>=0)close(console_lock);
     o_vmsg1(window,"orderOut:",NULL); /* window is about to be released by process exit */
     objc_autoreleasePoolPop(pool);
     return reaped?0:1;
