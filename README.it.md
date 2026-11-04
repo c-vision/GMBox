@@ -5,6 +5,10 @@ Windows 11 ARM64 usa il motore di GMBox; Linux usa Virtualization di Apple.
 
 [Read in English](README.md)
 
+![Desktop Windows 11 ARM64 in esecuzione su GMBox](docs/windows11-desktop.png)
+
+*Windows 11 Pro ARM64 in esecuzione con il motore nativo di GMBox.*
+
 ## Aprire GMBox
 
 Scarica l'app per Mac Apple silicon dalla pagina [Releases](https://github.com/c-vision/GMBox/releases/latest).
